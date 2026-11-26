@@ -1,0 +1,5 @@
+@import "tailwindcss";
+body { font-family: ui-sans-serif, system-ui, "Segoe UI", sans-serif; @apply bg-stone-50 text-stone-900 antialiased dark:bg-neutral-950 dark:text-stone-100; }
+@keyframes rise { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+.rise { animation: rise .6s ease-out both; }
+@media (prefers-reduced-motion: reduce) { .rise, .animate-spin { animation: none; } }

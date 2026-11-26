@@ -1,0 +1,7 @@
+client/node_modules/
+client/dist/
+client/tsconfig.tsbuildinfo
+server/node_modules/
+server/dist/
+server/data/
+server/.env

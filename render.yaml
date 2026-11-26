@@ -1,0 +1,27 @@
+services:
+  - type: web
+    name: unified-ai-wrapper
+    runtime: node
+    plan: starter
+    buildCommand: npm ci --prefix client && npm run build --prefix client && npm ci --prefix server && npm run build --prefix server
+    startCommand: npm start --prefix server
+    healthCheckPath: /health
+    disk:
+      name: unified-ai-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: SQLITE_PATH
+        value: /var/data/unified-ai.sqlite
+      - key: APP_URL
+        sync: false
+      - key: COOKIE_SECRET
+        generateValue: true
+      - key: CREDENTIAL_ENCRYPTION_KEY
+        sync: false
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: GOOGLE_CLIENT_SECRET
+        sync: false
