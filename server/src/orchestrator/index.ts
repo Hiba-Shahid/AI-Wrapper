@@ -1,5 +1,5 @@
 import { db } from '../db.js';
-import { encrypt, hashApiKey, randomToken } from '../crypto.js';
+import { decrypt, encrypt, hashApiKey, randomToken } from '../crypto.js';
 import { providers, providerOrder } from '../providers/index.js';
 import type { AccountOption, ConnectionStatus, ProviderId } from '../providers/types.js';
 export function ensureWrapperApiKey(userId: string) {
@@ -26,20 +26,60 @@ export async function setStatus(userId: string, p: ProviderId, status: Connectio
     .run(userId, p, status, extra.err ?? null, extra.account ?? null, extra.enc ?? null, extra.refreshEnc ?? null, extra.exp?.toISOString() ?? null);
   if (status === 'CONNECTED') ensureWrapperApiKey(userId);
 }
+
+export async function getCredential(userId: string, p: ProviderId) {
+  const row = db.prepare(`SELECT encrypted_access_token t, encrypted_refresh_token f, provider_account_id a,
+    token_expiry e, connection_status s FROM provider_connections WHERE user_id=? AND provider=?`)
+    .get(userId, p) as { t: string | null; f: string | null; a: string | null; e: string | null; s: ConnectionStatus } | undefined;
+  if (!row?.t) return null;
+  const expired = !!row.e && new Date(row.e).getTime() <= Date.now() + 60_000;
+  if (expired || row.s === 'EXPIRED') {
+    const refresh = row.f && providers[p].refreshToken ? decrypt(row.f) : null;
+    if (!refresh || !providers[p].refreshToken) {
+      await setStatus(userId, p, 'EXPIRED', { err: 'token_expired' });
+      return null;
+    }
+    try {
+      const next = await providers[p].refreshToken(refresh);
+      await setStatus(userId, p, 'CONNECTED', {
+        enc: encrypt(next.credential),
+        refreshEnc: next.refreshToken ? encrypt(next.refreshToken) : undefined,
+        exp: next.expiresAt,
+      });
+      return { token: next.credential, accountId: row.a };
+    } catch {
+      await setStatus(userId, p, 'EXPIRED', { err: 'token_refresh_failed' });
+      return null;
+    }
+  }
+  if (row.s === 'AUTHORIZING') await setStatus(userId, p, 'CONNECTED');
+  else if (row.s !== 'CONNECTED') return null;
+  return { token: decrypt(row.t), accountId: row.a };
+}
+
 export async function getStatuses(userId: string) {
   db.prepare('DELETE FROM cloudflare_pending_connections WHERE expires_at <= ?').run(new Date().toISOString());
-  const rows = db.prepare(`SELECT provider, connection_status, provider_account_id, last_error
+  const rows = db.prepare(`SELECT provider, connection_status, provider_account_id, last_error,
+    encrypted_access_token, encrypted_refresh_token, token_expiry
     FROM provider_connections WHERE user_id=?`).all(userId) as
-      { provider: ProviderId; connection_status: ConnectionStatus; provider_account_id: string | null; last_error: string | null }[];
+      { provider: ProviderId; connection_status: ConnectionStatus; provider_account_id: string | null; last_error: string | null; encrypted_access_token: string | null; encrypted_refresh_token: string | null; token_expiry: string | null }[];
   const pending = db.prepare(`SELECT accounts_json FROM cloudflare_pending_connections
     WHERE user_id=? AND expires_at>?`).get(userId, new Date().toISOString()) as { accounts_json: string } | undefined;
   const accountOptions = pending ? JSON.parse(pending.accounts_json) as AccountOption[] : undefined;
   return providerOrder.map((id) => {
     const a = providers[id], r = rows.find((x) => x.provider === id);
     // Unverified providers are always reported as pending and never block anything.
-    const selectionExpired = id === 'cloudflare' && r?.last_error === 'choose_account' && !accountOptions;
+    const hasCredential = !!r?.encrypted_access_token;
+    const canRefresh = !!r?.encrypted_refresh_token && !!a.refreshToken;
+    const tokenExpired = !!r?.token_expiry && new Date(r.token_expiry).getTime() <= Date.now() + 60_000;
+    const selectionExpired = id === 'cloudflare' && r?.last_error === 'choose_account' && !accountOptions && !hasCredential;
+    const recoverableAuthorization = r?.connection_status === 'AUTHORIZING' && hasCredential && (!tokenExpired || canRefresh);
+    const refreshableExpired = r?.connection_status === 'EXPIRED' && canRefresh && r.last_error !== 'token_refresh_failed';
     const status: ConnectionStatus = !a.verified ? 'PENDING_VERIFICATION'
-      : selectionExpired ? 'FAILED' : (r?.connection_status ?? 'NOT_CONNECTED');
+      : (tokenExpired && !canRefresh) || (r?.connection_status === 'EXPIRED' && !refreshableExpired) ? 'EXPIRED'
+        : recoverableAuthorization ? 'CONNECTED'
+          : refreshableExpired ? 'CONNECTED'
+            : selectionExpired ? 'FAILED' : (r?.connection_status ?? 'NOT_CONNECTED');
     const error = selectionExpired ? 'account_selection_expired' : r?.last_error ?? null;
     return { id, label: a.label, status, account: r?.provider_account_id ?? null, error,
       ...(id === 'cloudflare' && accountOptions ? { accountOptions } : {}) };

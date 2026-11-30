@@ -8,6 +8,7 @@ import { ensureWrapperApiKey, getStatuses, setStatus } from '../orchestrator/ind
 import { providers } from '../providers/index.js';
 import { initiateGoogleAuthorization } from '../providers/google/auth.js';
 import { CallbackError } from '../providers/openrouter/auth.js';
+import { PuterError, verifyPuterToken } from '../providers/puter/client.js';
 import type { ProviderId } from '../providers/types.js';
 
 export const auth = Router();
@@ -51,7 +52,7 @@ const needUserRedirect = (req: Request, res: Response, next: NextFunction) => {
 // Keep cookie-authenticated state changes same-origin; allow the API-key chat endpoint from configured web origins.
 export const sameOrigin = (req: Request, res: Response, next: NextFunction) => {
   const origin = req.get('Origin');
-  if (req.method !== 'POST' || !origin || origin === config.appOrigin) return next();
+  if (req.method !== 'POST' || !origin || origin === config.appOrigin || (!config.prod && config.corsOrigins.has(origin))) return next();
   const isAllowedApiRequest = req.path === '/api/chat/completions'
     && config.corsOrigins.has(origin)
     && /^Bearer uai_[A-Za-z0-9_-]+$/.test(req.get('Authorization') ?? '');
@@ -75,7 +76,9 @@ auth.post('/skip/:provider', needUser, async (req, res) => {
     return res.status(409).json({ error: 'provider_not_skippable' });
   }
   db.prepare('DELETE FROM cloudflare_pending_connections WHERE user_id=?').run(userId);
-  await setStatus(userId, a.id, 'SKIPPED');
+  const existing = db.prepare('SELECT encrypted_access_token FROM provider_connections WHERE user_id=? AND provider=?')
+    .get(userId, a.id) as { encrypted_access_token: string | null } | undefined;
+  if (!existing?.encrypted_access_token) await setStatus(userId, a.id, 'SKIPPED');
   res.json({ redirectUrl: '/?tab=providers' });
 });
 
@@ -121,6 +124,21 @@ auth.get('/api-key', needUser, (req, res) => {
     .get(uid(req)!) as { created_at: string; key_encrypted: string | null } | undefined;
   res.json({ createdAt: row?.created_at ?? null, apiKey: row?.key_encrypted ? decrypt(row.key_encrypted) : null });
 });
+auth.post('/puter/connect', needUser, async (req, res) => {
+  const token = req.body?.token;
+  if (typeof token !== 'string' || !token || token.length > 10_000) {
+    return res.status(400).json({ error: 'invalid_puter_token' });
+  }
+  try {
+    const username = await verifyPuterToken(token);
+    await setStatus(uid(req)!, 'puter', 'CONNECTED', { account: username, enc: encrypt(token) });
+    res.json({ ok: true });
+  } catch (error) {
+    const status = error instanceof PuterError && error.status >= 400 && error.status < 600 ? error.status : 502;
+    const message = error instanceof Error ? error.message : 'Could not verify Puter authorization.';
+    res.status(status).json({ error: 'puter_link_failed', message });
+  }
+});
 auth.post('/retry/:provider', needUser, async (req, res) => {
   const a = adapter(req.params.provider);
   if (!a?.verified) return res.status(409).json({ error: 'provider_unavailable' });
@@ -132,9 +150,9 @@ auth.post('/cloudflare/select-account', needUser, async (req, res) => {
   if (typeof accountId !== 'string' || !/^[a-f\d]{32}$/i.test(accountId)) {
     return res.status(400).json({ error: 'invalid_account_selection' });
   }
-  const pending = db.prepare(`SELECT encrypted_access_token, accounts_json, token_expiry FROM cloudflare_pending_connections
+  const pending = db.prepare(`SELECT encrypted_access_token, encrypted_refresh_token, accounts_json, token_expiry FROM cloudflare_pending_connections
     WHERE user_id=? AND expires_at>?`).get(userId, new Date().toISOString()) as
-      { encrypted_access_token: string; accounts_json: string; token_expiry: string | null } | undefined;
+      { encrypted_access_token: string; encrypted_refresh_token: string | null; accounts_json: string; token_expiry: string | null } | undefined;
   if (!pending) return res.status(409).json({ error: 'account_selection_expired' });
   const accounts = JSON.parse(pending.accounts_json) as { id: string; name: string }[];
   if (!accounts.some((account) => account.id === accountId)) {
@@ -142,6 +160,7 @@ auth.post('/cloudflare/select-account', needUser, async (req, res) => {
   }
   await setStatus(userId, 'cloudflare', 'CONNECTED', {
     account: accountId, enc: pending.encrypted_access_token,
+    refreshEnc: pending.encrypted_refresh_token,
     exp: pending.token_expiry ? new Date(pending.token_expiry) : undefined,
   });
   db.prepare('DELETE FROM cloudflare_pending_connections WHERE user_id=?').run(userId);
@@ -162,7 +181,9 @@ auth.get('/:provider/start', needUserRedirect, async (req, res) => {
   if (!a?.verified || !a.initiateAuthorization) return res.redirect(`${config.appUrl}/?error=unavailable`);
   const userId = uid(req)!;
   if (a.id === 'cloudflare') db.prepare('DELETE FROM cloudflare_pending_connections WHERE user_id=?').run(userId);
-  await setStatus(userId, a.id, 'AUTHORIZING');
+  const existing = db.prepare('SELECT encrypted_access_token FROM provider_connections WHERE user_id=? AND provider=?')
+    .get(userId, a.id) as { encrypted_access_token: string | null } | undefined;
+  if (!existing?.encrypted_access_token) await setStatus(userId, a.id, 'AUTHORIZING');
   res.redirect((await a.initiateAuthorization(userId)).redirectUrl);
 });
 auth.get('/:provider/callback', async (req, res) => {
@@ -172,29 +193,40 @@ auth.get('/:provider/callback', async (req, res) => {
     const r = await a.handleCallback(req.query as Record<string, string>);
     if (r.userId !== uid(req)) throw new CallbackError('session_mismatch', r.userId);
     if (r.accountOptions) {
-      db.prepare(`INSERT INTO cloudflare_pending_connections (user_id,encrypted_access_token,accounts_json,token_expiry,expires_at)
-        VALUES (?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET
+      db.prepare(`INSERT INTO cloudflare_pending_connections (user_id,encrypted_access_token,encrypted_refresh_token,accounts_json,token_expiry,expires_at)
+        VALUES (?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET
         encrypted_access_token=excluded.encrypted_access_token,
+        encrypted_refresh_token=excluded.encrypted_refresh_token,
         accounts_json=excluded.accounts_json,
         token_expiry=excluded.token_expiry,
         expires_at=excluded.expires_at`)
-        .run(r.userId, encrypt(r.credential), JSON.stringify(r.accountOptions), r.expiresAt?.toISOString() ?? null,
+        .run(r.userId, encrypt(r.credential), r.refreshToken ? encrypt(r.refreshToken) : null,
+          JSON.stringify(r.accountOptions), r.expiresAt?.toISOString() ?? null,
           new Date(Date.now() + 10 * 60 * 1000).toISOString());
-      await setStatus(r.userId, a.id, 'AUTHORIZING', { err: 'choose_account' });
+      const existing = db.prepare('SELECT encrypted_access_token FROM provider_connections WHERE user_id=? AND provider=?')
+        .get(r.userId, a.id) as { encrypted_access_token: string | null } | undefined;
+      if (!existing?.encrypted_access_token) await setStatus(r.userId, a.id, 'AUTHORIZING', { err: 'choose_account' });
       return res.redirect(a.id === 'cloudflare' ? `${config.appUrl}/?connecting=cloudflare` : `${config.appUrl}/?tab=providers`);
     }
     if (a.id === 'cloudflare') db.prepare('DELETE FROM cloudflare_pending_connections WHERE user_id=?').run(r.userId);
-    await setStatus(r.userId, a.id, 'CONNECTED', { account: r.accountId, enc: encrypt(r.credential), exp: r.expiresAt });
+    await setStatus(r.userId, a.id, 'CONNECTED', {
+      account: r.accountId, enc: encrypt(r.credential),
+      refreshEnc: r.refreshToken ? encrypt(r.refreshToken) : undefined, exp: r.expiresAt,
+    });
     res.redirect(`${config.appUrl}/?tab=providers`);
   } catch (e) {
     const code = e instanceof CallbackError ? e.code : 'failed';
     const userId = e instanceof CallbackError ? e.userId : undefined;
     if (userId) {
-      await setStatus(userId, a.id, a.id === 'cloudflare' ? 'SKIPPED' : code === 'cancelled' ? 'NOT_CONNECTED' : 'FAILED', { err: code });
+      const existing = db.prepare('SELECT encrypted_access_token FROM provider_connections WHERE user_id=? AND provider=?')
+        .get(userId, a.id) as { encrypted_access_token: string | null } | undefined;
+      if (!existing?.encrypted_access_token) {
+        await setStatus(userId, a.id, a.id === 'cloudflare' ? 'SKIPPED' : code === 'cancelled' ? 'NOT_CONNECTED' : 'FAILED', { err: code });
+      }
     } else if (a.id === 'cloudflare' && uid(req)) {
-      const current = db.prepare('SELECT connection_status FROM provider_connections WHERE user_id=? AND provider=?')
-        .get(uid(req), a.id) as { connection_status: string } | undefined;
-      if (current?.connection_status === 'AUTHORIZING') {
+      const current = db.prepare('SELECT connection_status, encrypted_access_token FROM provider_connections WHERE user_id=? AND provider=?')
+        .get(uid(req), a.id) as { connection_status: string; encrypted_access_token: string | null } | undefined;
+      if (current?.connection_status === 'AUTHORIZING' && !current.encrypted_access_token) {
         await setStatus(uid(req)!, a.id, 'SKIPPED', { err: code });
       }
     }

@@ -17,6 +17,10 @@ const corsOrigins = new Set([
   appOrigin,
   ...(process.env.CORS_ORIGINS ?? '').split(',').map((origin) => origin.trim()).filter(Boolean).map(parseOrigin),
 ]);
+if (process.env.NODE_ENV !== 'production') {
+  corsOrigins.add('http://127.0.0.1:3000');
+  corsOrigins.add('http://localhost:3000');
+}
 export const config = {
   prod: process.env.NODE_ENV === 'production',
   port: Number(process.env.PORT ?? 4000),

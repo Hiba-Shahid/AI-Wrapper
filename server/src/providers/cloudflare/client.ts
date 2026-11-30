@@ -1,4 +1,5 @@
 export const CF_API = 'https://api.cloudflare.com/client/v4';
+export const MAX_CLOUDFLARE_COMPLETION_TOKENS = 2048;
 export class CfError extends Error { constructor(public status: number, public code: string, message: string) { super(message); } }
 type Env = { success?: boolean; result?: any; errors?: { code: number; message: string }[] };
 
@@ -16,4 +17,7 @@ export const MODEL_RE = /^@cf\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 export const runModelBody = (token: string, accountId: string, model: string, body: unknown) =>
   cf(token, `/accounts/${encodeURIComponent(accountId)}/ai/run/${model}`, { method: 'POST', body: JSON.stringify(body) });
 export const runModel = (token: string, accountId: string, model: string, prompt: string) =>
-  cf(token, `/accounts/${encodeURIComponent(accountId)}/ai/run/${model}`, { method: 'POST', body: JSON.stringify({ prompt }) });
+  cf(token, `/accounts/${encodeURIComponent(accountId)}/ai/run/${model}`, {
+    method: 'POST',
+    body: JSON.stringify({ prompt, max_tokens: MAX_CLOUDFLARE_COMPLETION_TOKENS }),
+  });

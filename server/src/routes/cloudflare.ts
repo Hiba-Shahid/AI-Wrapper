@@ -1,7 +1,6 @@
 import { Router, type Request } from 'express';
 import { db } from '../db.js';
-import { decrypt } from '../crypto.js';
-import { setStatus, getStatuses } from '../orchestrator/index.js';
+import { getCredential, setStatus, getStatuses } from '../orchestrator/index.js';
 import { providers } from '../providers/index.js';
 import { CfError, MODEL_RE, runModel } from '../providers/cloudflare/client.js';
 import { DEFAULT_CLOUDFLARE_MODEL, getAvailableModels } from '../providers/cloudflare/models.js';
@@ -12,12 +11,9 @@ cloudflareRoutes.use(needUser);
 
 /** Ownership: always scoped by the session's user id; credentials never leave the server. */
 async function creds(req: Request) {
-  const row = db.prepare(`SELECT encrypted_access_token t, provider_account_id a, token_expiry e
-    FROM provider_connections WHERE user_id=? AND provider='cloudflare' AND connection_status='CONNECTED'`).get(uid(req)) as
-      { t: string | null; a: string | null; e: string | null } | undefined;
-  if (!row?.t || !row.a) return null;
-  if (row.e && new Date(row.e) < new Date()) { await setStatus(uid(req)!, 'cloudflare', 'EXPIRED'); return null; }
-  return { token: decrypt(row.t), accountId: row.a as string };
+  const credential = await getCredential(uid(req)!, 'cloudflare');
+  if (!credential?.accountId) return null;
+  return { token: credential.token, accountId: credential.accountId };
 }
 function fail(req: Request, res: any, e: unknown) {
   if (e instanceof CfError) {

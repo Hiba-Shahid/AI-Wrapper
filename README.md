@@ -1,4 +1,4 @@
-# Unified AI Wrapper — OpenRouter + Cloudflare
+# Unified AI Wrapper — OpenRouter, Cloudflare + Puter.js
 
 The app uses a local SQLite database. Its schema and database file are created automatically when the server starts.
 
@@ -20,6 +20,30 @@ This repository includes a Render Blueprint (`render.yaml`) for a single web ser
 4. If enabling Cloudflare, set `CLOUDFLARE_CLIENT_ID`, `CLOUDFLARE_CLIENT_SECRET`, and `CLOUDFLARE_REDIRECT_URI` in Render. Set the redirect URI to `<APP_URL>/auth/cloudflare/callback` and register that exact URI with Cloudflare. The existing `.env.example` documents the optional Cloudflare scopes.
 5. Deploy. Render uses `/health` for health checks. Keep the attached disk and encryption key; losing either can cause data loss or make stored credentials unreadable.
 
+## Deploy to Koyeb
+The root `Dockerfile` builds the client and API and runs them as one production web service. The app listens on port `8000` and serves the client and API from the same origin.
+
+1. Push the repository to GitHub and create a Web Service on Koyeb from that repository. Select the `Dockerfile` builder at the repository root.
+2. Select a region that supports Koyeb Volumes (currently Washington, D.C. or Frankfurt), use a standard instance (Free and Eco instances cannot use volumes), and keep the service scaled to one instance.
+3. Create and attach a Koyeb Volume mounted at `/var/data`. Set `SQLITE_PATH` to `/var/data/unified-ai.sqlite`; do not store the database on the container's local filesystem. Koyeb Volumes are currently in public preview, have no redundancy, and require separate backups. See [Koyeb's volume limitations](https://www.koyeb.com/docs/reference/volumes).
+4. Configure the exposed web port as `8000` and set the HTTP health check path to `/health`. Set these environment variables:
+   - `NODE_ENV=production`
+   - `PORT=8000`
+   - `APP_URL` to the HTTPS URL Koyeb assigns to the service
+   - `SQLITE_PATH=/var/data/unified-ai.sqlite`
+   - `COOKIE_SECRET` to a new random secret
+   - `CREDENTIAL_ENCRYPTION_KEY` to a base64-encoded random 32-byte key
+   - `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`
+5. Add `<APP_URL>/api/auth/google/callback` as an authorized redirect URI for the Google OAuth client. If enabling Cloudflare, also set `CLOUDFLARE_CLIENT_ID`, `CLOUDFLARE_CLIENT_SECRET`, and `CLOUDFLARE_REDIRECT_URI=<APP_URL>/auth/cloudflare/callback`, and register that Cloudflare redirect URI.
+6. Deploy the service. Keep the volume and `CREDENTIAL_ENCRYPTION_KEY` stable; losing either can cause data loss or make saved provider credentials unreadable.
+
+Generate the two application secrets locally and enter them directly in Koyeb; do not commit them:
+
+```sh
+node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
+node -e "console.log(require('node:crypto').randomBytes(32).toString('base64'))"
+```
+
 ## Environment variables
 | Var | Purpose |
 |---|---|
@@ -34,6 +58,7 @@ This repository includes a Render Blueprint (`render.yaml`) for a single web ser
 - See [ARCHITECTURE.md](./ARCHITECTURE.md) for the architecture diagram and request flows.
 - "Continue with Google" signs the user in using the `openid` and `email` scopes.
 - OpenRouter returns a persistent API key: no refresh, no expiry. It is encrypted (AES-256-GCM) and never sent to the browser.
+- Puter is linked with the user's Puter sign-in token, verified by the server, and encrypted at rest. Puter is only used as a final inference fallback; its usage is attributed to the linked Puter account.
 - Auth state rows are consumed atomically (`PENDING`→`USED`), so a state or code cannot be replayed.
 - Pending providers never block the dashboard; only OpenRouter gates "Linked".
 
@@ -47,19 +72,20 @@ Dev now runs on http://localhost:3000 (Vite proxies `/api` and `/auth` to the AP
 
 Local test:
 1. Set your Cloudflare OAuth client ID and secret in `server/.env`. The client needs `account-settings.read` (Account Settings Read), `ai.read`, and `ai.write` scopes. Account Settings Read allows the backend to discover the authorized user's accounts.
-2. After Google sign-in, the app opens Providers. Users can link OpenRouter and Cloudflare separately from that screen. Only members of the account that owns the private OAuth client can authorize Cloudflare; users must still approve access on Cloudflare. If multiple Cloudflare accounts are available, choose one from the account-selection screen.
-3. Run a prompt in the "Run a Workers AI model" panel. Check the Cloudflare dashboard's AI usage to confirm attribution.
+2. After Google sign-in, the app opens Providers. Users can link OpenRouter, Cloudflare, and Puter separately from that screen. Linking Puter prompts the user to sign in to their Puter account. Only members of the account that owns the private OAuth client can authorize Cloudflare; users must still approve access on Cloudflare. If multiple Cloudflare accounts are available, choose one from the account-selection screen.
+3. Provider links and encrypted credentials persist in SQLite across server restarts. Cloudflare access tokens are refreshed when the OAuth server issues a refresh token. Existing Cloudflare links may need one relink after upgrading to save that token; Puter links made from the Providers screen are stored server-side.
+4. Run a prompt in the "Run a Workers AI model" panel. Check the Cloudflare dashboard's AI usage to confirm attribution.
 
 ## Playground (use case)
-After OpenRouter is linked, the app opens the **Providers** tab. In the Playground, requests are routed to OpenRouter for the first 50 successful requests per user, then automatically to Cloudflare Workers AI. The provider cannot be manually changed; the server enforces the route. Users can select an OpenRouter free model before the fallback; Cloudflare uses the configured default model after the switch. Requests go `browser → POST /api/chat/completions → server (decrypts your stored credentials) → provider`. Streaming is not implemented; responses arrive whole.
+After OpenRouter is linked, the app opens the **Providers** tab. Requests are routed to OpenRouter for the first 50 successful requests per user, then to Cloudflare Workers AI. If OpenRouter returns a throttling/server error, the wrapper tries Cloudflare and then Puter; after the request limit, a Cloudflare failure or unlinked account falls back to Puter when linked. Puter uses `gpt-5.4-nano` by default. The provider cannot be manually changed; the server enforces the route. Requests go `client → POST /api/chat/completions → server (decrypts linked credentials) → provider`. Streaming is not implemented; responses arrive whole.
 
 OpenRouter's batch-only models (IDs ending in `:batch`) are omitted from the interactive model list because they cannot be used with the chat completions endpoint.
-Only OpenRouter free variants (IDs ending in `:free`) are shown or accepted by the chat endpoint; paid OpenRouter models are rejected server-side. Cloudflare Workers AI is a separate provider and may have separate charges.
+Only OpenRouter free variants (IDs ending in `:free`) are shown or accepted by the chat endpoint; paid OpenRouter models are rejected server-side. Cloudflare Workers AI may have separate charges. Puter fallback requests use the linked Puter account and are subject to that account's usage limits and terms.
 
 ## Wrapper API key
-Each Google account receives one active wrapper API key automatically after Google sign-in. The user is then directed to Providers, where the key is available to copy and providers can be linked. The server stores the key encrypted with the user ID and keeps a SHA-256 hash for authentication. OpenRouter and Cloudflare credentials are also stored encrypted with that user ID when linked.
+Each Google account receives one active wrapper API key automatically after Google sign-in. The user is then directed to Providers, where the key is available to copy and providers can be linked. The server stores the key encrypted with the user ID and keeps a SHA-256 hash for authentication. OpenRouter, Cloudflare, and Puter credentials are also stored encrypted with that user ID when linked.
 
-Send requests to `POST /api/chat/completions` with the key as a Bearer token. The key identifies the Google account whose linked provider credentials and 50-request OpenRouter-to-Cloudflare routing are used. Clients only need to send `messages`; the wrapper selects an available free OpenRouter model when `model` is omitted. Supplying an optional `model` lets the caller choose a free OpenRouter model before the Cloudflare switch.
+Send requests to `POST /api/chat/completions` with the key as a Bearer token. The key identifies the Google account whose linked provider credentials and routing policy are used. Clients only need to send `messages`; the wrapper selects an available free OpenRouter model when `model` is omitted. Supplying an optional `model` lets the caller choose a free OpenRouter model before the Cloudflare switch. If Puter is used as the final fallback, the requested model is replaced with Puter's configured default.
 
 ```sh
 curl "$APP_URL/api/chat/completions" \

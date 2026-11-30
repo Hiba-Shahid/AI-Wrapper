@@ -2,6 +2,7 @@ import { config } from '../../config.js';
 import { createAuthSession, consumeAuthSession } from '../../orchestrator/sessions.js';
 import type { AccountOption } from '../types.js';
 import { CallbackError } from '../openrouter/auth.js';
+import { CfError } from './client.js';
 
 // Verified against developers.cloudflare.com/fundamentals/oauth/integrate-with-cloudflare
 const AUTH_URL = 'https://dash.cloudflare.com/oauth2/auth';
@@ -84,9 +85,9 @@ export async function handleCallback(q: Record<string, string | undefined>) {
   }
   if (!res.ok) throw new CallbackError(`token_exchange_${res.status}`, s.user_id);
   // Response shape is standard OAuth 2.0; refresh_token/expires_in are used only if actually returned.
-  let t: { access_token?: string; expires_in?: number };
+  let t: { access_token?: string; refresh_token?: string; expires_in?: number };
   try {
-    t = await res.json() as { access_token?: string; expires_in?: number };
+    t = await res.json() as { access_token?: string; refresh_token?: string; expires_in?: number };
   } catch {
     throw new CallbackError('token_exchange_invalid_response', s.user_id);
   }
@@ -95,7 +96,40 @@ export async function handleCallback(q: Record<string, string | undefined>) {
   return {
     userId: s.user_id,
     credential: t.access_token,
+    ...(t.refresh_token ? { refreshToken: t.refresh_token } : {}),
     ...(accounts.length === 1 ? { accountId: accounts[0].id } : { accountOptions: accounts }),
     expiresAt: t.expires_in ? new Date(Date.now() + t.expires_in * 1000) : undefined,
+  };
+}
+
+export async function refreshCloudflareToken(refreshToken: string) {
+  const c = cfConfig();
+  let response: Response;
+  try {
+    response = await fetch(TOKEN_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Authorization: `Basic ${Buffer.from(`${encodeURIComponent(c.id)}:${encodeURIComponent(c.secret)}`).toString('base64')}`,
+      },
+      body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: refreshToken }),
+    });
+  } catch {
+    throw new CfError(502, 'token_refresh_failed', 'Could not reach Cloudflare to refresh the access token.');
+  }
+  if (!response.ok) {
+    throw new CfError(response.status, 'token_refresh_failed', `Cloudflare token refresh returned ${response.status}.`);
+  }
+  let token: { access_token?: string; refresh_token?: string; expires_in?: number };
+  try {
+    token = await response.json() as { access_token?: string; refresh_token?: string; expires_in?: number };
+  } catch {
+    throw new CfError(502, 'token_refresh_failed', 'Cloudflare returned an invalid token refresh response.');
+  }
+  if (!token.access_token) throw new CfError(502, 'token_refresh_failed', 'Cloudflare did not return a refreshed access token.');
+  return {
+    credential: token.access_token,
+    ...(token.refresh_token ? { refreshToken: token.refresh_token } : {}),
+    expiresAt: token.expires_in ? new Date(Date.now() + token.expires_in * 1000) : undefined,
   };
 }

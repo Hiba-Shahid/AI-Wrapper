@@ -1,5 +1,15 @@
 import { useEffect, useState } from 'react';
 
+declare global {
+  interface Window {
+    puter?: {
+      auth: {
+        signIn(): Promise<{ token?: string }>;
+      };
+    };
+  }
+}
+
 type Status = 'NOT_CONNECTED' | 'AUTHORIZING' | 'CONNECTED' | 'FAILED' | 'SKIPPED' | 'EXPIRED' | 'REVOKED' | 'PENDING_VERIFICATION';
 type Provider = { id: string; label: string; status: Status; account: string | null; error: string | null; accountOptions?: { id: string; name: string }[] };
 
@@ -19,6 +29,8 @@ const MESSAGES: Record<string, string> = {
   oauth_unsupported_response_type: 'The Cloudflare OAuth client must allow the authorization code response type.',
   oauth_server_error: 'Cloudflare had an authorization error. Try again later.',
   oauth_temporarily_unavailable: 'Cloudflare authorization is temporarily unavailable. Try again later.',
+  token_expired: 'This provider authorization expired. Relink the provider to continue.',
+  token_refresh_failed: 'Could not refresh Cloudflare authorization. Relink Cloudflare and try again.',
 };
 const LABEL: Record<Status, string> = {
   NOT_CONNECTED: 'Not Linked', AUTHORIZING: 'Waiting for authorization', CONNECTED: 'Linked', FAILED: 'Failed',
@@ -47,7 +59,7 @@ function Landing({ error }: { error?: string }) {
       <div aria-hidden className="pointer-events-none absolute -top-40 left-1/2 size-[42rem] -translate-x-1/2 rounded-full bg-gradient-to-br from-sky-300/30 via-indigo-300/20 to-transparent blur-3xl dark:from-sky-500/15 dark:via-indigo-500/10" />
       <section className="rise relative w-full max-w-md text-center">
         <h1 className="text-4xl font-semibold tracking-tight sm:text-5xl">One API for your AI providers</h1>
-        <p className="mx-auto mt-4 max-w-sm text-stone-600 dark:text-stone-400">Sign in or create an account with Google, then link OpenRouter or Cloudflare.</p>
+        <p className="mx-auto mt-4 max-w-sm text-stone-600 dark:text-stone-400">Sign in or create an account with Google, then link your AI providers.</p>
         {error && <p role="alert" className="mt-6 rounded-lg bg-amber-100 px-4 py-3 text-sm text-amber-900 dark:bg-amber-500/10 dark:text-amber-200">{MESSAGES[error] ?? MESSAGES.failed}</p>}
         <button onClick={start} disabled={busy}
           className="mt-8 inline-flex w-full items-center justify-center gap-3 rounded-full border border-stone-300 bg-white px-6 py-3.5 text-base font-medium text-stone-800 shadow-sm transition hover:shadow-md focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-500 disabled:opacity-70 dark:border-neutral-700 dark:bg-neutral-900 dark:text-stone-100">
@@ -62,6 +74,7 @@ function Landing({ error }: { error?: string }) {
 function Row({ p, reload }: { p: Provider; reload: () => void }) {
   const linkable = p.status !== 'PENDING_VERIFICATION';
   const [actionError, setActionError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
   const act = async (path: string, body?: object) => {
     setActionError(null);
     const r = await post(path, body);
@@ -70,12 +83,30 @@ function Row({ p, reload }: { p: Provider; reload: () => void }) {
     if (j.redirectUrl) window.location.href = j.redirectUrl;
     else reload();
   };
+  const linkPuter = async () => {
+    setActionError(null);
+    setBusy(true);
+    try {
+      if (!window.puter) throw new Error('Puter.js did not load. Check your connection and refresh.');
+      const { token } = await window.puter.auth.signIn();
+      if (!token) throw new Error('Puter sign-in did not return an authorization token.');
+      const r = await post('/api/auth/puter/connect', { token });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.message ?? j.error ?? 'Could not link Puter.');
+      reload();
+    } catch (e) {
+      setActionError(e instanceof Error ? e.message : 'Could not link Puter.');
+    } finally {
+      setBusy(false);
+    }
+  };
   const tone = p.status === 'CONNECTED' ? 'text-emerald-600 dark:text-emerald-400' : p.status === 'FAILED' ? 'text-red-600 dark:text-red-400' : 'text-stone-500';
   return (
     <li className="flex flex-wrap items-center justify-between gap-3 py-4">
       <div>
         <p className="flex items-center gap-2 font-medium">{p.id === 'cloudflare' && <svg viewBox="0 0 24 24" className="size-5 text-orange-500" fill="currentColor" aria-hidden><path d="M17.5 19H7a5 5 0 1 1 .9-9.9A6 6 0 0 1 19 11.5a3.8 3.8 0 0 1-1.5 7.5z"/></svg>}{p.label}</p>
         <p className={`text-sm ${tone}`}>{p.status === 'AUTHORIZING' && <Spinner />} {LABEL[p.status]}{p.account ? ` · ${p.account}` : ''}</p>
+        {p.id === 'puter' && <p className="text-xs text-stone-500">Used as the final fallback for wrapper API requests; usage is charged to this Puter account.</p>}
         {p.status === 'PENDING_VERIFICATION' && <p className="text-xs text-stone-500">Delegated access hasn’t been verified for this provider yet.</p>}
         {p.error && <p role="alert" className="mt-2 text-xs text-red-600 dark:text-red-400">{MESSAGES[p.error] ?? 'The link failed. Try relinking.'}</p>}
         {actionError && <p role="alert" className="mt-2 text-xs text-red-600 dark:text-red-400">{actionError}</p>}
@@ -83,9 +114,9 @@ function Row({ p, reload }: { p: Provider; reload: () => void }) {
       {linkable && (
         <div className="flex gap-2 text-sm">
           {p.status === 'CONNECTED'
-            ? (<><button className="rounded-full px-3 py-1.5 hover:bg-stone-200 dark:hover:bg-neutral-800" onClick={() => act(`/api/auth/retry/${p.id}`)}>Relink</button>
-                <button className="rounded-full px-3 py-1.5 hover:bg-stone-200 dark:hover:bg-neutral-800" onClick={() => act(`/api/auth/disconnect/${p.id}`)}>Unlink</button></>)
-            : <button className="rounded-full bg-stone-900 px-4 py-1.5 text-white dark:bg-stone-100 dark:text-neutral-900" onClick={() => act(`/api/auth/retry/${p.id}`)}>{p.status === 'FAILED' ? 'Retry' : 'Link'}</button>}
+            ? (<><button disabled={busy} className="rounded-full px-3 py-1.5 hover:bg-stone-200 disabled:opacity-50 dark:hover:bg-neutral-800" onClick={p.id === 'puter' ? linkPuter : () => act(`/api/auth/retry/${p.id}`)}>{busy ? 'Linking…' : 'Relink'}</button>
+                <button disabled={busy} className="rounded-full px-3 py-1.5 hover:bg-stone-200 disabled:opacity-50 dark:hover:bg-neutral-800" onClick={() => act(`/api/auth/disconnect/${p.id}`)}>Unlink</button></>)
+            : <button disabled={busy} className="rounded-full bg-stone-900 px-4 py-1.5 text-white disabled:opacity-50 dark:bg-stone-100 dark:text-neutral-900" onClick={p.id === 'puter' ? linkPuter : () => act(`/api/auth/retry/${p.id}`)}>{busy ? 'Linking…' : p.status === 'FAILED' ? 'Retry' : 'Link'}</button>}
         </div>)}
     </li>
   );
@@ -309,7 +340,7 @@ function Dashboard({ providers, reload }: { providers: Provider[]; reload: () =>
   return (
     <main className="mx-auto min-h-screen max-w-2xl px-6 py-16">{tabs}
       <h1 className="text-3xl font-semibold tracking-tight">{ready ? 'Your AI providers' : 'Link AI providers'}</h1>
-      <p className="mt-2 text-stone-600 dark:text-stone-400">{ready ? 'Providers marked pending are being verified and don’t affect the rest.' : 'Link OpenRouter or Cloudflare to use the wrapper.'}</p>
+      <p className="mt-2 text-stone-600 dark:text-stone-400">{ready ? 'Providers marked pending are being verified and don’t affect the rest.' : 'Link OpenRouter, Cloudflare, or Puter to use the wrapper.'}</p>
       <ul className="mt-8 divide-y divide-stone-200 dark:divide-neutral-800">{providers.map((p) => <Row key={p.id} p={p} reload={reload} />)}</ul>
       {providers.some((p) => p.id === 'cloudflare' && p.status === 'CONNECTED') && <CloudflarePanel />}
       <ApiKeyPanel />

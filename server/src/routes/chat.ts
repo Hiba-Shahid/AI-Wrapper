@@ -1,17 +1,18 @@
 import { Router } from 'express';
 import { db } from '../db.js';
-import { decrypt, encrypt } from '../crypto.js';
-import { setStatus } from '../orchestrator/index.js';
+import { getCredential, setStatus } from '../orchestrator/index.js';
 import { needApiUser } from './auth.js';
-import { CfError, MODEL_RE, runModelBody } from '../providers/cloudflare/client.js';
+import { CfError, MAX_CLOUDFLARE_COMPLETION_TOKENS, MODEL_RE, runModelBody } from '../providers/cloudflare/client.js';
 import { DEFAULT_CLOUDFLARE_MODEL, getAvailableModels as cfModels } from '../providers/cloudflare/models.js';
 import { OrError, orChat, orModels } from '../providers/openrouter/client.js';
+import { DEFAULT_PUTER_MODEL, puterChat, PuterError } from '../providers/puter/client.js';
 import type { ModelInfo, ProviderId } from '../providers/types.js';
 
 export const chatRoutes = Router();
-const ENABLED: ProviderId[] = ['openrouter', 'cloudflare'];
+const ENABLED: ProviderId[] = ['openrouter', 'cloudflare', 'puter'];
 const OPENROUTER_REQUEST_LIMIT = 50;
-const MAX_COMPLETION_TOKENS = 4096;
+const MAX_OPENROUTER_COMPLETION_TOKENS = 4096;
+const MAX_PUTER_COMPLETION_TOKENS = 4096;
 const DEFAULT_MODEL_CACHE_MS = 5 * 60 * 1000;
 type Creds = { token: string; accountId: string | null };
 let cachedDefaultOpenRouterModel: { id: string; expiresAt: number } | undefined;
@@ -39,26 +40,44 @@ function recordOpenRouterSuccess(userId: string): number {
   return row.openrouter_successes;
 }
 
-async function creds(userId: string, p: ProviderId): Promise<Creds | null> {
-  const r = db.prepare(`SELECT encrypted_access_token t, provider_account_id a, token_expiry e
-    FROM provider_connections WHERE user_id=? AND provider=? AND connection_status='CONNECTED'`).get(userId, p) as
-      { t: string | null; a: string | null; e: string | null } | undefined;
-  if (!r?.t) return null;
-  if (r.e && new Date(r.e).getTime() <= Date.now() + 60_000) {
-    await setStatus(userId, p, 'EXPIRED');
-    return null;
-  }
-  return { token: decrypt(r.t), accountId: r.a };
+const creds = (userId: string, p: ProviderId): Promise<Creds | null> => getCredential(userId, p);
+
+async function puterFallback(userId: string, messages: { role: string; content: string }[]) {
+  const c = await creds(userId, 'puter');
+  if (!c) return null;
+  const content = await puterChat(c.token, messages, DEFAULT_PUTER_MODEL, MAX_PUTER_COMPLETION_TOKENS);
+  if (!content.trim()) throw new Error('Puter returned an empty response.');
+  return { provider: 'puter' as const, model: DEFAULT_PUTER_MODEL, content };
+}
+
+async function cloudflareFallback(userId: string, messages: { role: string; content: string }[]) {
+  const c = await creds(userId, 'cloudflare');
+  if (!c?.accountId) return null;
+  const content = (await runModelBody(
+    c.token,
+    c.accountId,
+    DEFAULT_CLOUDFLARE_MODEL,
+    { messages, max_tokens: MAX_CLOUDFLARE_COMPLETION_TOKENS },
+  ))?.response ?? '';
+  if (!content.trim()) throw new Error('Cloudflare returned an empty response.');
+  return { provider: 'cloudflare' as const, model: DEFAULT_CLOUDFLARE_MODEL, content };
 }
 
 chatRoutes.get('/models', needApiUser, async (req, res) => {
   const models: ModelInfo[] = [], errors: string[] = [];
-  const defaultModels: Partial<Record<ProviderId, string>> = { cloudflare: DEFAULT_CLOUDFLARE_MODEL };
+  const defaultModels: Partial<Record<ProviderId, string>> = {
+    cloudflare: DEFAULT_CLOUDFLARE_MODEL,
+    puter: DEFAULT_PUTER_MODEL,
+  };
   await Promise.all(ENABLED.map(async (p) => {
     try {
       const c = await creds(res.locals.userId, p); if (!c) return;
       if (p === 'openrouter') {
         models.push(...await orModels(c.token));
+        return;
+      }
+      if (p === 'puter') {
+        models.push({ id: DEFAULT_PUTER_MODEL, name: DEFAULT_PUTER_MODEL, provider: 'puter' });
         return;
       }
       const cloudflareModels = await cfModels(c.token, c.accountId!);
@@ -103,6 +122,45 @@ chatRoutes.post('/chat/completions', needApiUser, async (req, res) => {
   catch (e) {
     return res.status(500).json({ error: 'credential_lookup_failed', message: e instanceof Error ? e.message : 'Credential lookup failed.' });
   }
+  if (!c && provider === 'openrouter') {
+    let fallbackErrorMessage: string | undefined;
+    try {
+      const fallback = await cloudflareFallback(userId, msgs);
+      if (fallback) return res.json({ ...fallback, completedRequests, nextProvider: 'openrouter' });
+    } catch (error) {
+      if (error instanceof CfError && error.status === 401) await setStatus(userId, 'cloudflare', 'EXPIRED');
+      fallbackErrorMessage = error instanceof Error ? `Cloudflare fallback failed: ${error.message}` : 'Cloudflare fallback failed.';
+    }
+    try {
+      const fallback = await puterFallback(userId, msgs);
+      if (fallback) return res.json({ ...fallback, completedRequests, nextProvider: 'openrouter' });
+    } catch (error) {
+      if (error instanceof PuterError && error.status === 401) await setStatus(userId, 'puter', 'EXPIRED');
+      const message = error instanceof Error ? error.message : 'Puter inference failed.';
+      fallbackErrorMessage = `${fallbackErrorMessage ? `${fallbackErrorMessage} ` : ''}Puter fallback failed: ${message}`;
+    }
+    if (fallbackErrorMessage) {
+      return res.status(502).json({ error: 'inference_failed', message: fallbackErrorMessage });
+    }
+  }
+  if (!c && provider === 'cloudflare') {
+    try {
+      const fallback = await puterFallback(userId, msgs);
+      if (fallback) {
+        return res.json({
+          ...fallback, completedRequests,
+          nextProvider: 'cloudflare',
+        });
+      }
+    } catch (error) {
+      if (error instanceof PuterError && error.status === 401) await setStatus(userId, 'puter', 'EXPIRED');
+      const status = error instanceof PuterError && error.status >= 400 && error.status < 600 ? error.status : 502;
+      return res.status(status).json({
+        error: 'inference_failed',
+        message: error instanceof Error ? `Puter fallback failed: ${error.message}` : 'Puter fallback failed.',
+      });
+    }
+  }
   if (!c) return res.status(409).json({ error: 'not_connected', message: `${provider} is not Linked.` });
   let routedModel = provider === 'cloudflare' ? DEFAULT_CLOUDFLARE_MODEL : requestedModel;
   const choseDefaultModel = provider === 'openrouter' && !routedModel;
@@ -118,8 +176,8 @@ chatRoutes.post('/chat/completions', needApiUser, async (req, res) => {
     return res.status(503).json({ error: 'provider_unavailable', message: 'The configured fallback model is invalid.' });
   }
   try {
-    const content = provider === 'openrouter' ? await orChat(c.token, routedModel, msgs, MAX_COMPLETION_TOKENS)
-      : ((await runModelBody(c.token, c.accountId!, routedModel, { messages: msgs, max_tokens: MAX_COMPLETION_TOKENS }))?.response ?? '');
+    const content = provider === 'openrouter' ? await orChat(c.token, routedModel, msgs, MAX_OPENROUTER_COMPLETION_TOKENS)
+      : ((await runModelBody(c.token, c.accountId!, routedModel, { messages: msgs, max_tokens: MAX_CLOUDFLARE_COMPLETION_TOKENS }))?.response ?? '');
     const totalCompletedRequests = provider === 'openrouter'
       ? recordOpenRouterSuccess(userId)
       : completedRequests;
@@ -135,32 +193,40 @@ chatRoutes.post('/chat/completions', needApiUser, async (req, res) => {
     }
     if (status === 401) await setStatus(userId, provider, 'EXPIRED'); // never keep serving a rejected credential
     let fallbackErrorMessage: string | undefined;
+    const shouldTryPuter = provider === 'cloudflare'
+      || (provider === 'openrouter' && e instanceof OrError && (status === 429 || status >= 500));
     if (provider === 'openrouter' && e instanceof OrError && (status === 429 || status >= 500)) {
       try {
-        const fallback = await creds(userId, 'cloudflare');
-        if (fallback?.accountId) {
-          const content = (await runModelBody(
-            fallback.token,
-            fallback.accountId,
-            DEFAULT_CLOUDFLARE_MODEL,
-            { messages: msgs, max_tokens: MAX_COMPLETION_TOKENS },
-          ))?.response ?? '';
-          if (!content.trim()) throw new Error('Cloudflare returned an empty response.');
-          return res.json({
-            provider: 'cloudflare',
-            model: DEFAULT_CLOUDFLARE_MODEL,
-            content,
-            completedRequests,
-            nextProvider: completedRequests < OPENROUTER_REQUEST_LIMIT ? 'openrouter' : 'cloudflare',
-          });
-        }
+        const fallback = await cloudflareFallback(userId, msgs);
+        if (fallback) return res.json({
+          ...fallback,
+          completedRequests,
+          nextProvider: completedRequests < OPENROUTER_REQUEST_LIMIT ? 'openrouter' : 'cloudflare',
+        });
       } catch (fallbackError) {
         if (fallbackError instanceof CfError && fallbackError.status === 401) {
           await setStatus(userId, 'cloudflare', 'EXPIRED');
         }
         fallbackErrorMessage = fallbackError instanceof Error
-          ? fallbackError.message
+          ? `Cloudflare fallback failed: ${fallbackError.message}`
           : 'Cloudflare inference failed.';
+      }
+    }
+    if (shouldTryPuter) {
+      try {
+        const fallback = await puterFallback(userId, msgs);
+        if (fallback) {
+          return res.json({
+            ...fallback, completedRequests,
+            nextProvider: completedRequests < OPENROUTER_REQUEST_LIMIT ? 'openrouter' : 'cloudflare',
+          });
+        }
+      } catch (fallbackError) {
+        if (fallbackError instanceof PuterError && fallbackError.status === 401) {
+          await setStatus(userId, 'puter', 'EXPIRED');
+        }
+        const message = fallbackError instanceof Error ? fallbackError.message : 'Puter inference failed.';
+        fallbackErrorMessage = `${fallbackErrorMessage ? `${fallbackErrorMessage} ` : ''}Puter fallback failed: ${message}`;
       }
     }
     const originalMessage = status === 402
@@ -171,7 +237,7 @@ chatRoutes.post('/chat/completions', needApiUser, async (req, res) => {
           ? e.message
           : 'Inference failed.';
     const message = fallbackErrorMessage
-      ? `${originalMessage} Cloudflare fallback failed: ${fallbackErrorMessage}`
+      ? `${originalMessage} ${fallbackErrorMessage}`
       : originalMessage;
     res.status(status >= 400 && status < 600 ? status : 502).json({ error: 'inference_failed', message });
   }

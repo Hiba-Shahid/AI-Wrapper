@@ -40,9 +40,14 @@ CREATE TABLE IF NOT EXISTS auth_sessions (
   db.exec(`CREATE TABLE IF NOT EXISTS cloudflare_pending_connections (
     user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
     encrypted_access_token TEXT NOT NULL,
+    encrypted_refresh_token TEXT,
     accounts_json TEXT NOT NULL,
     token_expiry TEXT,
     expires_at TEXT NOT NULL
   );`);
+  const pendingColumns = db.pragma('table_info(cloudflare_pending_connections)') as { name: string }[];
+  if (!pendingColumns.some(({ name }) => name === 'encrypted_refresh_token')) {
+    db.exec('ALTER TABLE cloudflare_pending_connections ADD COLUMN encrypted_refresh_token TEXT');
+  }
   db.prepare("DELETE FROM provider_connections WHERE provider='gemini'").run();
 }
