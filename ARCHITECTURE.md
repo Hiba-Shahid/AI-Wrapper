@@ -33,6 +33,7 @@ flowchart TD
     Cloudflare["Cloudflare Workers AI<br/>configured default model"]
     Puter["Puter.js<br/>linked user's account"]
     Response["Return JSON response"]
+    Error["Return request error"]
     Playground --> Auth
     External --> Auth
     Auth --> Chat
@@ -40,10 +41,11 @@ flowchart TD
     Route -->|"Yes"| OpenRouter
     Route -->|"No"| Cloudflare
     OpenRouter --> Response
-    OpenRouter -->|"429 / 5xx"| Cloudflare
+    OpenRouter -->|"error or empty content"| Cloudflare
     Cloudflare --> Response
-    Cloudflare -->|"failure or unavailable"| Puter
+    Cloudflare -->|"error or empty content"| Puter
     Puter --> Response
+    Puter -->|"error or empty content"| Error
   end
 
   Auth <-->|"Validate key hash / load user"| DB
@@ -52,4 +54,4 @@ flowchart TD
 
 Google sign-in provisions the wrapper API key and returns the user to Providers, where OpenRouter, Cloudflare, and Puter are linked separately. Provider credentials are encrypted and stored against that user's ID. The Puter account is authenticated in the browser; its token is verified by the server before being encrypted and stored.
 
-The caller sends messages only. The wrapper selects the model and route on the server; model and provider overrides are rejected, and the response exposes only generated content. The first 50 successful chat requests use OpenRouter; later requests use Cloudflare. OpenRouter throttling/server errors fall back to Cloudflare, then Puter; unavailable providers fall back to the next linked provider. Failed requests do not increment the OpenRouter success count. Puter requests use its default model and the linked user's account.
+The caller sends messages only. The wrapper selects the model and route on the server; model and provider overrides are rejected, and the response exposes only generated content. The first 50 successful chat requests use OpenRouter; later requests start with Cloudflare. A provider succeeds only when it returns non-empty assistant content. Any provider error or empty response falls through to the next linked provider in order: OpenRouter, Cloudflare, then Puter. If all linked providers fail, the wrapper returns an error. Failed requests do not increment the OpenRouter success count. Puter requests use its default model and the linked user's account.

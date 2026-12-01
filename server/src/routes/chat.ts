@@ -42,25 +42,48 @@ function recordOpenRouterSuccess(userId: string): number {
 
 const creds = (userId: string, p: ProviderId): Promise<Creds | null> => getCredential(userId, p);
 
-async function puterFallback(userId: string, messages: { role: string; content: string }[]) {
-  const c = await creds(userId, 'puter');
-  if (!c) return null;
-  const content = await puterChat(c.token, messages, DEFAULT_PUTER_MODEL, MAX_PUTER_COMPLETION_TOKENS);
-  if (!content.trim()) throw new Error('Puter returned an empty response.');
-  return { content };
+async function requestFromProvider(userId: string, provider: ProviderId, messages: { role: string; content: string }[]): Promise<string | undefined> {
+  const c = await creds(userId, provider);
+  if (!c) return undefined;
+  let content: string;
+  if (provider === 'openrouter') {
+    try {
+      const model = await defaultOpenRouterModel(c.token);
+      if (!model) throw new Error('No compatible OpenRouter model is available.');
+      content = await orChat(c.token, model, messages, MAX_OPENROUTER_COMPLETION_TOKENS);
+    } catch (error) {
+      if (error instanceof OrError && (error.status === 400 || error.status === 404)) {
+        cachedDefaultOpenRouterModel = undefined;
+      }
+      throw error;
+    }
+  } else if (provider === 'cloudflare') {
+    if (!c.accountId) throw new Error('Cloudflare account is not selected.');
+    if (!MODEL_RE.test(DEFAULT_CLOUDFLARE_MODEL)) throw new Error('Invalid Cloudflare model configuration.');
+    content = (await runModelBody(
+      c.token,
+      c.accountId,
+      DEFAULT_CLOUDFLARE_MODEL,
+      { messages, max_tokens: MAX_CLOUDFLARE_COMPLETION_TOKENS },
+    ))?.response ?? '';
+  } else {
+    content = await puterChat(c.token, messages, DEFAULT_PUTER_MODEL, MAX_PUTER_COMPLETION_TOKENS);
+  }
+  if (!content.trim()) throw new Error(`${provider} returned an empty response.`);
+  if (provider === 'openrouter') recordOpenRouterSuccess(userId);
+  return content;
 }
 
-async function cloudflareFallback(userId: string, messages: { role: string; content: string }[]) {
-  const c = await creds(userId, 'cloudflare');
-  if (!c?.accountId) return null;
-  const content = (await runModelBody(
-    c.token,
-    c.accountId,
-    DEFAULT_CLOUDFLARE_MODEL,
-    { messages, max_tokens: MAX_CLOUDFLARE_COMPLETION_TOKENS },
-  ))?.response ?? '';
-  if (!content.trim()) throw new Error('Cloudflare returned an empty response.');
-  return { content };
+async function markRejectedCredentialExpired(userId: string, provider: ProviderId, error: unknown) {
+  const rejected = (provider === 'openrouter' && error instanceof OrError && error.status === 401)
+    || (provider === 'cloudflare' && error instanceof CfError && error.status === 401)
+    || (provider === 'puter' && error instanceof PuterError && error.status === 401);
+  if (!rejected) return;
+  try {
+    await setStatus(userId, provider, 'EXPIRED');
+  } catch (statusError) {
+    console.error('Failed to mark rejected provider credential as expired', statusError);
+  }
 }
 
 chatRoutes.post('/chat/completions', needApiUser, async (req, res) => {
@@ -80,110 +103,25 @@ chatRoutes.post('/chat/completions', needApiUser, async (req, res) => {
   if (!validMessages) return res.status(400).json({ error: 'invalid_request' });
   const userId = res.locals.userId;
   const completedRequests = completedOpenRouterRequests(userId);
-  const provider: ProviderId = completedRequests < OPENROUTER_REQUEST_LIMIT ? 'openrouter' : 'cloudflare';
-  if (!ENABLED.includes(provider)) {
-    return res.status(503).json({ error: 'provider_unavailable', message: 'The request could not be completed. Please try again later.' });
-  }
   const msgs = messages.map((m: any) => ({ role: m.role, content: m.content })); // strip unknown fields
-  let c: Creds | null;
-  try { c = await creds(userId, provider); }
-  catch (e) {
-    console.error('Credential lookup failed', e);
-    return res.status(500).json({ error: 'credential_lookup_failed', message: 'The request could not be prepared. Please try again later.' });
-  }
-  if (!c && provider === 'openrouter') {
-    let fallbackFailed = false;
+  const providers = completedRequests < OPENROUTER_REQUEST_LIMIT ? ENABLED : ENABLED.slice(1);
+  let providerAvailable = false;
+  for (const provider of providers) {
     try {
-      const fallback = await cloudflareFallback(userId, msgs);
-      if (fallback) return res.json(fallback);
+      const content = await requestFromProvider(userId, provider, msgs);
+      if (content === undefined) continue;
+      return res.json({ content });
     } catch (error) {
-      fallbackFailed = true;
-      console.error('Automatic inference fallback failed', error);
-      if (error instanceof CfError && error.status === 401) await setStatus(userId, 'cloudflare', 'EXPIRED');
-    }
-    try {
-      const fallback = await puterFallback(userId, msgs);
-      if (fallback) return res.json(fallback);
-    } catch (error) {
-      fallbackFailed = true;
-      console.error('Automatic inference fallback failed', error);
-      if (error instanceof PuterError && error.status === 401) await setStatus(userId, 'puter', 'EXPIRED');
-    }
-    if (fallbackFailed) {
-      return res.status(502).json({
-        error: 'inference_failed',
-        message: 'The request could not be completed. Please try again later.',
-      });
+      providerAvailable = true;
+      console.error(`Automatic inference failed for ${provider}`, error);
+      await markRejectedCredentialExpired(userId, provider, error);
     }
   }
-  if (!c && provider === 'cloudflare') {
-    try {
-      const fallback = await puterFallback(userId, msgs);
-      if (fallback) return res.json(fallback);
-    } catch (error) {
-      console.error('Automatic inference fallback failed', error);
-      if (error instanceof PuterError && error.status === 401) await setStatus(userId, 'puter', 'EXPIRED');
-      const status = error instanceof PuterError && error.status >= 400 && error.status < 600 ? error.status : 502;
-      return res.status(status).json({
-        error: 'inference_failed',
-        message: 'The request could not be completed. Please try again later.',
-      });
-    }
+  if (!providerAvailable) {
+    return res.status(409).json({ error: 'not_connected', message: 'No linked AI provider is available for this request.' });
   }
-  if (!c) return res.status(409).json({ error: 'not_connected', message: 'No linked AI provider is available for this request.' });
-  let routedModel = provider === 'cloudflare' ? DEFAULT_CLOUDFLARE_MODEL : undefined;
-  const choseDefaultModel = provider === 'openrouter';
-  if (!routedModel) {
-    try { routedModel = await defaultOpenRouterModel(c.token) ?? undefined; }
-    catch (e) {
-      console.error('Automatic model selection failed', e);
-      const status = e instanceof OrError ? e.status : 502;
-      return res.status(status).json({ error: 'model_lookup_failed', message: 'Could not prepare the request. Please try again later.' });
-    }
-    if (!routedModel) return res.status(503).json({ error: 'no_models_available', message: 'No AI model is currently available. Please try again later.' });
-  }
-  if (provider === 'cloudflare' && !MODEL_RE.test(routedModel)) {
-    return res.status(503).json({ error: 'provider_unavailable', message: 'The request could not be completed. Please try again later.' });
-  }
-  try {
-    const content = provider === 'openrouter' ? await orChat(c.token, routedModel, msgs, MAX_OPENROUTER_COMPLETION_TOKENS)
-      : ((await runModelBody(c.token, c.accountId!, routedModel, { messages: msgs, max_tokens: MAX_CLOUDFLARE_COMPLETION_TOKENS }))?.response ?? '');
-    if (provider === 'openrouter') recordOpenRouterSuccess(userId);
-    res.json({ content });
-  } catch (e) {
-    console.error('Inference request failed', e);
-    const status = e instanceof OrError || e instanceof CfError ? e.status : 500;
-    if (choseDefaultModel && e instanceof OrError && (status === 400 || status === 404)) {
-      cachedDefaultOpenRouterModel = undefined;
-    }
-    if (status === 401) await setStatus(userId, provider, 'EXPIRED'); // never keep serving a rejected credential
-    const shouldTryPuter = provider === 'cloudflare'
-      || (provider === 'openrouter' && e instanceof OrError && (status === 429 || status >= 500));
-    if (provider === 'openrouter' && e instanceof OrError && (status === 429 || status >= 500)) {
-      try {
-        const fallback = await cloudflareFallback(userId, msgs);
-        if (fallback) return res.json(fallback);
-      } catch (fallbackError) {
-        console.error('Automatic inference fallback failed', fallbackError);
-        if (fallbackError instanceof CfError && fallbackError.status === 401) {
-          await setStatus(userId, 'cloudflare', 'EXPIRED');
-        }
-      }
-    }
-    if (shouldTryPuter) {
-      try {
-        const fallback = await puterFallback(userId, msgs);
-        if (fallback) return res.json(fallback);
-      } catch (fallbackError) {
-        console.error('Automatic inference fallback failed', fallbackError);
-        if (fallbackError instanceof PuterError && fallbackError.status === 401) {
-          await setStatus(userId, 'puter', 'EXPIRED');
-        }
-      }
-    }
-    res.status(status >= 400 && status < 600 ? status : 502).json({
-      error: 'inference_failed',
-      message: 'The request could not be completed. Please try again later.',
-    });
-  }
+  return res.status(502).json({
+    error: 'inference_failed',
+    message: 'The request could not be completed. Please try again later.',
+  });
 });
