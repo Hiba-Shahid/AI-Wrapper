@@ -49,6 +49,13 @@ function GoogleMark() {
 
 function Landing({ error }: { error?: string }) {
   const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    const handlePageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) setBusy(false);
+    };
+    window.addEventListener('pageshow', handlePageShow);
+    return () => window.removeEventListener('pageshow', handlePageShow);
+  }, []);
   async function start() {
     setBusy(true);
     try { window.location.href = ((await (await post('/api/auth/start')).json()) as { redirectUrl: string }).redirectUrl; }
