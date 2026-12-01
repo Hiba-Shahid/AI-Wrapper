@@ -27,7 +27,7 @@ flowchart TD
     Playground["Playground<br/>session cookie"]
     External["External app<br/>Bearer wrapper API key"]
     Auth["Backend verifies session or API key"]
-    Chat["POST /api/chat/completions<br/>messages; model optional"]
+    Chat["POST /api/chat/completions<br/>messages only"]
     Route{"Successful OpenRouter<br/>requests below 50?"}
     OpenRouter["OpenRouter<br/>requested free model"]
     Cloudflare["Cloudflare Workers AI<br/>configured default model"]
@@ -52,4 +52,4 @@ flowchart TD
 
 Google sign-in provisions the wrapper API key and returns the user to Providers, where OpenRouter, Cloudflare, and Puter are linked separately. Provider credentials are encrypted and stored against that user's ID. The Puter account is authenticated in the browser; its token is verified by the server before being encrypted and stored.
 
-The caller sends messages to the wrapper; `model` is optional, and the wrapper selects an available free OpenRouter model when omitted. The first 50 successful chat requests use OpenRouter; later requests use Cloudflare. OpenRouter throttling/server errors fall back to Cloudflare, then Puter; Cloudflare failures or an unavailable Cloudflare account fall back to Puter. Failed requests do not increment the OpenRouter success count. Puter requests use its default model and the linked user's account. `GET /api/models` uses the same session-or-Bearer authentication.
+The caller sends messages only. The wrapper selects the model and route on the server; model and provider overrides are rejected, and the response exposes only generated content. The first 50 successful chat requests use OpenRouter; later requests use Cloudflare. OpenRouter throttling/server errors fall back to Cloudflare, then Puter; unavailable providers fall back to the next linked provider. Failed requests do not increment the OpenRouter success count. Puter requests use its default model and the linked user's account.

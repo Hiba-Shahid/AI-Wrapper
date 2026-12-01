@@ -130,31 +130,6 @@ function Row({ p, reload }: { p: Provider; reload: () => void }) {
 }
 
 
-function CloudflarePanel() {
-  const [models, setModels] = useState<string[]>([]); const [model, setModel] = useState(''); const [prompt, setPrompt] = useState('Explain OAuth in one sentence.');
-  const [out, setOut] = useState<string | null>(null); const [err, setErr] = useState<string | null>(null); const [busy, setBusy] = useState(false);
-  useEffect(() => { fetch('/api/providers/cloudflare/models').then(async (r) => { const j = await r.json(); if (!r.ok) throw new Error(j.message ?? j.error); setModels(j.map((m: { id: string }) => m.id)); }).catch((e) => setErr(`Model list unavailable: ${e.message}`)); }, []);
-  async function run() {
-    setBusy(true); setErr(null); setOut(null);
-    const r = await fetch('/api/providers/cloudflare/inference', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ prompt, ...(model && { model }) }) });
-    const j = await r.json(); setBusy(false);
-    if (!r.ok) return setErr(j.message ?? j.error);
-    setOut(j.result?.response ?? JSON.stringify(j.result));
-  }
-  return (
-    <section className="mt-8 rounded-xl border border-stone-200 p-5 dark:border-neutral-800">
-      <h2 className="font-medium">Run a Workers AI model</h2>
-      <select value={model} onChange={(e) => setModel(e.target.value)} className="mt-3 w-full rounded-lg border border-stone-300 bg-transparent px-3 py-2 text-sm dark:border-neutral-700">
-        <option value="">Default model</option>{models.map((m) => <option key={m} value={m}>{m}</option>)}
-      </select>
-      <textarea value={prompt} onChange={(e) => setPrompt(e.target.value)} rows={3} className="mt-3 w-full rounded-lg border border-stone-300 bg-transparent px-3 py-2 text-sm dark:border-neutral-700" />
-      <button onClick={run} disabled={busy || !prompt.trim()} className="mt-3 rounded-full bg-stone-900 px-4 py-1.5 text-sm text-white disabled:opacity-60 dark:bg-stone-100 dark:text-neutral-900">{busy ? 'Running…' : 'Run'}</button>
-      {err && <p role="alert" className="mt-3 text-sm text-red-600 dark:text-red-400">{err}</p>}
-      {out && <p className="mt-3 whitespace-pre-wrap text-sm">{out}</p>}
-    </section>
-  );
-}
-
 function CloudflareAccountSelection({ providers }: { providers: Provider[] }) {
   const provider = providers.find((p) => p.id === 'cloudflare');
   const accountOptions = provider?.accountOptions;
@@ -230,28 +205,16 @@ function CloudflareAccountSelection({ providers }: { providers: Provider[] }) {
   );
 }
 
-type Model = { id: string; name: string; provider: string };
 type Msg = { role: 'user' | 'assistant'; content: string };
-type Routing = { provider: string; completedRequests: number; requestLimit: number };
 function Playground() {
-  const [models, setModels] = useState<Model[]>([]); const [notes, setNotes] = useState<string[]>([]);
-  const [defaultModels, setDefaultModels] = useState<Record<string, string>>({});
-  const [model, setModel] = useState(''); const [routing, setRouting] = useState<Routing | null>(null);
   const [msgs, setMsgs] = useState<Msg[]>([]); const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false); const [err, setErr] = useState<string | null>(null);
-  useEffect(() => { fetch('/api/models').then((r) => r.json()).then((j: { models: Model[]; errors: string[]; defaultModels?: Record<string, string>; routing: Routing }) => {
-    const openRouterModels = j.models.filter((m) => m.provider === 'openrouter');
-    setModels(openRouterModels); setNotes(j.errors); setDefaultModels(j.defaultModels ?? {}); setRouting(j.routing);
-    const first = openRouterModels[0];
-    if (first) setModel(first.id);
-  }).catch(() => setErr('Could not load models.')); }, []);
   async function send() {
     const next: Msg[] = [...msgs, { role: 'user', content: input.trim() }];
     setMsgs(next); setInput(''); setBusy(true); setErr(null);
     try {
-      const r = await fetch('/api/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model, messages: next }) });
+      const r = await fetch('/api/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ messages: next }) });
       const j = await r.json(); if (!r.ok) throw new Error(j.message ?? j.error);
-      setRouting({ provider: j.nextProvider, completedRequests: j.completedRequests, requestLimit: routing?.requestLimit ?? 50 });
       setMsgs([...next, { role: 'assistant', content: j.content }]);
     } catch (e) { setErr((e as Error).message); } finally { setBusy(false); }
   }
@@ -259,29 +222,15 @@ function Playground() {
   return (
     <section>
       <h1 className="text-3xl font-semibold tracking-tight">Playground</h1>
-      <p className="mt-2 text-stone-600 dark:text-stone-400">
-        {routing?.provider === 'cloudflare'
-          ? 'Requests are now routed to Cloudflare Workers AI.'
-          : `Requests use OpenRouter${routing ? ` (${routing.completedRequests}/${routing.requestLimit} successful requests)` : ''}, then switch automatically to Cloudflare Workers AI.`}
-      </p>
-      {notes.map((n) => <p key={n} className="mt-3 text-sm text-amber-700 dark:text-amber-300">{n}</p>)}
-      <div className="mt-6 flex flex-wrap gap-3">
-        {routing?.provider === 'cloudflare'
-          ? <p className={`${field} flex-1`}>{defaultModels.cloudflare ?? 'Cloudflare Workers AI default model'}</p>
-          : <>
-              <input list="model-options" value={model} onChange={(e) => setModel(e.target.value)} placeholder="OpenRouter model" className={`${field} min-w-64 flex-1`} aria-label="OpenRouter model" />
-              <datalist id="model-options">{models.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}</datalist>
-            </>}
-        {msgs.length > 0 && <button onClick={() => setMsgs([])} className="text-sm text-stone-500 underline">Clear</button>}
-      </div>
+      {msgs.length > 0 && <button onClick={() => setMsgs([])} className="mt-6 text-sm text-stone-500 underline">Clear conversation</button>}
       <div className="mt-6 space-y-4" aria-live="polite">
         {msgs.map((m, i) => <div key={i} className={m.role === 'user' ? 'ml-auto max-w-[85%] rounded-2xl bg-stone-200 px-4 py-2.5 text-sm dark:bg-neutral-800' : 'max-w-[90%] whitespace-pre-wrap text-sm leading-relaxed'}>{m.content}</div>)}
         {busy && <p className="text-sm text-stone-500"><Spinner /> Thinking…</p>}
         {err && <p role="alert" className="text-sm text-red-600 dark:text-red-400">{err}</p>}
       </div>
       <div className="mt-6 flex gap-3">
-        <textarea value={input} onChange={(e) => setInput(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && input.trim() && (routing?.provider === 'cloudflare' || model) && !busy) send(); }} rows={3} placeholder="Ask something… (Ctrl+Enter to send)" className={`${field} flex-1`} />
-        <button onClick={send} disabled={busy || !input.trim() || (routing?.provider !== 'cloudflare' && !model)} className="self-end rounded-full bg-stone-900 px-5 py-2 text-sm text-white disabled:opacity-50 dark:bg-stone-100 dark:text-neutral-900">Send</button>
+        <textarea value={input} onChange={(e) => setInput(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && input.trim() && !busy) send(); }} rows={3} placeholder="Ask something… (Ctrl+Enter to send)" className={`${field} flex-1`} />
+        <button onClick={send} disabled={busy || !input.trim()} className="self-end rounded-full bg-stone-900 px-5 py-2 text-sm text-white disabled:opacity-50 dark:bg-stone-100 dark:text-neutral-900">Send</button>
       </div>
     </section>
   );
@@ -336,7 +285,7 @@ function ApiKeyPanel() {
 }
 
 function Dashboard({ providers, reload }: { providers: Provider[]; reload: () => void }) {
-  const ready = providers.some((p) => p.id === 'openrouter' && p.status === 'CONNECTED');
+  const ready = providers.some((p) => p.status === 'CONNECTED');
   const requestedTab = new URLSearchParams(location.search).get('tab');
   const [tab, setTab] = useState<'chat' | 'providers'>(requestedTab === 'providers' || !ready ? 'providers' : 'chat');
   const tabs = ready && (
@@ -349,9 +298,7 @@ function Dashboard({ providers, reload }: { providers: Provider[]; reload: () =>
       <h1 className="text-3xl font-semibold tracking-tight">{ready ? 'Your AI providers' : 'Link AI providers'}</h1>
       <p className="mt-2 text-stone-600 dark:text-stone-400">{ready ? 'Providers marked pending are being verified and don’t affect the rest.' : 'Link OpenRouter, Cloudflare, or Puter to use the wrapper.'}</p>
       <ul className="mt-8 divide-y divide-stone-200 dark:divide-neutral-800">{providers.map((p) => <Row key={p.id} p={p} reload={reload} />)}</ul>
-      {providers.some((p) => p.id === 'cloudflare' && p.status === 'CONNECTED') && <CloudflarePanel />}
       <ApiKeyPanel />
-      {ready && <p className="mt-10 rounded-lg border border-dashed border-stone-300 p-6 text-sm text-stone-500 dark:border-neutral-700">Model selection and chat arrive in Phase 4.</p>}
       <button className="mt-10 text-sm text-stone-500 underline" onClick={async () => { await post('/api/auth/logout'); location.href = '/'; }}>Sign out</button>
     </main>
   );

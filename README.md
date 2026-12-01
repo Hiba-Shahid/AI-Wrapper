@@ -74,18 +74,17 @@ Local test:
 1. Set your Cloudflare OAuth client ID and secret in `server/.env`. The client needs `account-settings.read` (Account Settings Read), `ai.read`, and `ai.write` scopes. Account Settings Read allows the backend to discover the authorized user's accounts.
 2. After Google sign-in, the app opens Providers. Users can link OpenRouter, Cloudflare, and Puter separately from that screen. Linking Puter prompts the user to sign in to their Puter account. Only members of the account that owns the private OAuth client can authorize Cloudflare; users must still approve access on Cloudflare. If multiple Cloudflare accounts are available, choose one from the account-selection screen.
 3. Provider links and encrypted credentials persist in SQLite across server restarts. Cloudflare access tokens are refreshed when the OAuth server issues a refresh token. Existing Cloudflare links may need one relink after upgrading to save that token; Puter links made from the Providers screen are stored server-side.
-4. Run a prompt in the "Run a Workers AI model" panel. Check the Cloudflare dashboard's AI usage to confirm attribution.
+4. Send a prompt from the Playground. The wrapper chooses the provider and model on the server; there is no provider-specific model panel. Check the Cloudflare dashboard's AI usage to confirm attribution.
 
 ## Playground (use case)
-After OpenRouter is linked, the app opens the **Providers** tab. Requests are routed to OpenRouter for the first 50 successful requests per user, then to Cloudflare Workers AI. If OpenRouter returns a throttling/server error, the wrapper tries Cloudflare and then Puter; after the request limit, a Cloudflare failure or unlinked account falls back to Puter when linked. Puter uses `gpt-5.4-nano` by default. The provider cannot be manually changed; the server enforces the route. Requests go `client → POST /api/chat/completions → server (decrypts linked credentials) → provider`. Streaming is not implemented; responses arrive whole.
+After at least one provider is linked, the Playground is available. The server chooses the provider, route, and model: it uses OpenRouter for the first 50 successful requests per user, then Cloudflare Workers AI. If OpenRouter returns a throttling/server error, the wrapper tries Cloudflare and then Puter; if a configured provider is unavailable, the wrapper falls back to the next available provider. Puter uses `gpt-5.4-nano` by default. Users cannot select or change the provider, route, or model. Requests go `client → POST /api/chat/completions → server (decrypts linked credentials and applies routing) → provider`. Streaming is not implemented; responses arrive whole.
 
-OpenRouter's batch-only models (IDs ending in `:batch`) are omitted from the interactive model list because they cannot be used with the chat completions endpoint.
-Only OpenRouter free variants (IDs ending in `:free`) are shown or accepted by the chat endpoint; paid OpenRouter models are rejected server-side. Cloudflare Workers AI may have separate charges. Puter fallback requests use the linked Puter account and are subject to that account's usage limits and terms.
+The wrapper selects from free OpenRouter models and excludes batch-only models because they cannot be used with the chat completions endpoint. Model discovery and selection happen server-side. Requests that include `model`, `provider`, or routing controls are rejected. Cloudflare Workers AI may have separate charges. Puter fallback requests use the linked Puter account and are subject to that account's usage limits and terms.
 
 ## Wrapper API key
 Each Google account receives one active wrapper API key automatically after Google sign-in. The user is then directed to Providers, where the key is available to copy and providers can be linked. The server stores the key encrypted with the user ID and keeps a SHA-256 hash for authentication. OpenRouter, Cloudflare, and Puter credentials are also stored encrypted with that user ID when linked.
 
-Send requests to `POST /api/chat/completions` with the key as a Bearer token. The key identifies the Google account whose linked provider credentials and routing policy are used. Clients only need to send `messages`; the wrapper selects an available free OpenRouter model when `model` is omitted. Supplying an optional `model` lets the caller choose a free OpenRouter model before the Cloudflare switch. If Puter is used as the final fallback, the requested model is replaced with Puter's configured default.
+Send requests to `POST /api/chat/completions` with the key as a Bearer token. The key identifies the Google account whose linked provider credentials and routing policy are used. Clients send only `messages`; the wrapper selects the provider, route, and model server-side. Requests containing `model`, `provider`, `router`, `route`, or `routing` fields are rejected. If Puter is used as a fallback, the wrapper uses Puter's configured default model.
 
 ```sh
 curl "$APP_URL/api/chat/completions" \
@@ -94,4 +93,4 @@ curl "$APP_URL/api/chat/completions" \
   -d '{"messages":[{"role":"user","content":"Hello"}]}'
 ```
 
-The response contains `provider`, `model`, and `content` fields. The server chooses the provider; clients cannot override the routing policy. The wrapper requests up to 4096 generated tokens per response; provider/model limits may be lower. `GET /api/models` can also be called with the same Bearer token to retrieve available models.
+The response contains only a `content` field; provider and model details are not exposed. The wrapper requests up to 4096 generated tokens per response; provider/model limits may be lower.

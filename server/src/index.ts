@@ -6,7 +6,6 @@ import { fileURLToPath } from 'node:url';
 import { config } from './config.js';
 import { initDb } from './db.js';
 import { chatRoutes } from './routes/chat.js';
-import { cloudflareRoutes } from './routes/cloudflare.js';
 import { auth, sameOrigin } from './routes/auth.js';
 await initDb();
 const app = express();
@@ -27,8 +26,7 @@ app.use('/api/auth', auth);
 // Redirect URI registered with Cloudflare is <APP_URL>/auth/cloudflare/callback; forward into the shared provider routes.
 app.get('/auth/cloudflare', (_q, r) => r.redirect('/api/auth/cloudflare/start'));
 app.get('/auth/cloudflare/callback', (q, r) => r.redirect(`/api/auth/cloudflare/callback${q.url.slice(q.path.length)}`));
-app.use('/api/providers/cloudflare', cloudflareRoutes);
-app.use('/api', chatRoutes); // GET /api/models, POST /api/chat/completions (streaming not implemented)
+app.use('/api', chatRoutes); // POST /api/chat/completions (streaming not implemented)
 if (config.prod) {
   const clientDist = resolve(dirname(fileURLToPath(import.meta.url)), '../../client/dist');
   if (!existsSync(resolve(clientDist, 'index.html'))) {
